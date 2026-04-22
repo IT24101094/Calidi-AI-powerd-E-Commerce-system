@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import type { Product } from "@/lib/types";
 import { useCart } from "@/context/CartContext";
@@ -11,10 +11,36 @@ interface ProductCardProps {
 
 export default function ProductCard({ product }: ProductCardProps) {
   const { addItem } = useCart();
+  const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:5000/api";
+  const API_ORIGIN = API_BASE.replace(/\/api\/?$/, "");
+  const noImagePlaceholder =
+    "data:image/svg+xml;utf8," +
+    encodeURIComponent(
+      `<svg xmlns='http://www.w3.org/2000/svg' width='600' height='800' viewBox='0 0 600 800'><rect width='100%' height='100%' fill='#f2f2f2'/><text x='50%' y='50%' dominant-baseline='middle' text-anchor='middle' fill='#8b8b8b' font-family='Arial, sans-serif' font-size='28'>No Image</text></svg>`
+    );
+
+  const fallbackImage = useMemo(() => {
+    if (!Number.isFinite(Number(product.p_id))) return "";
+    return `${API_ORIGIN}/api/products/image/${product.p_id}`;
+  }, [API_ORIGIN, product.p_id]);
+
+  const normalizeImageUrl = (raw?: string) => {
+    const value = String(raw || "").trim();
+    if (!value) return fallbackImage;
+    if (/^https?:\/\//i.test(value)) return encodeURI(value);
+    if (value.startsWith("//")) return encodeURI(`http:${value}`);
+    if (value.startsWith("/")) return encodeURI(`${API_ORIGIN}${value}`);
+    return encodeURI(value);
+  };
 
   const initialSize = product.sizes && product.sizes.length > 0 ? product.sizes[0] : "N/A";
   const [selectedSize, setSelectedSize] = useState(initialSize);
   const [showSizes, setShowSizes] = useState(false);
+  const [imageSrc, setImageSrc] = useState<string>(() => normalizeImageUrl(product.image));
+
+  useEffect(() => {
+    setImageSrc(normalizeImageUrl(product.image));
+  }, [product.image, product.p_id]);
 
   const isOutOfStock = product.stock !== undefined && product.stock <= 0;
   const isLowStock = product.stock !== undefined && product.stock > 0 && product.lowStockThreshold !== undefined && product.stock <= product.lowStockThreshold;
@@ -42,7 +68,18 @@ export default function ProductCard({ product }: ProductCardProps) {
         onMouseEnter={() => setShowSizes(true)}
         onMouseLeave={() => setShowSizes(false)}
       >
-        <img src={product.image} alt={product.name} className={`w-full h-full object-cover ${isOutOfStock ? "opacity-50 grayscale" : ""}`} />
+        <img
+          src={imageSrc}
+          alt={product.name}
+          onError={() => {
+            if (fallbackImage && imageSrc !== fallbackImage) {
+              setImageSrc(fallbackImage);
+            } else {
+              setImageSrc(noImagePlaceholder);
+            }
+          }}
+          className={`w-full h-full object-cover ${isOutOfStock ? "opacity-50 grayscale" : ""}`}
+        />
 
         {/* Stock badge */}
         {isOutOfStock && (

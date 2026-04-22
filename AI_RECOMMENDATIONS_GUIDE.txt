@@ -1,0 +1,309 @@
+CALIDI AI RECOMMENDATIONS GUIDE
+========================================
+
+Purpose
+-------
+This document explains:
+1) Every AI recommendation type in the CALIDI project
+2) Where each one appears in UI
+3) Exact frontend/backend/python files and code lines
+4) Simple examples for each recommendation
+5) How calidi.py builds the .npz model file and how it is used at runtime
+
+--------------------------------------------------
+A) RECOMMENDATION TYPES IN CALIDI
+--------------------------------------------------
+
+1) Product Similarity Recommendations ("More like this")
+Use case:
+- Show items similar to the currently viewed product.
+
+Simple example:
+- User opens product p_id=120 (a pink kurthi).
+- System returns top similar items by vector similarity.
+
+UI location:
+- Product detail recommendation block.
+
+Frontend:
+- File: frontend/src/components/Recommendations.tsx
+- API call line: 19 (GET /api/products/recommendations/:currentProductId)
+
+Backend API route:
+- File: backend/routes/productRoutes.js
+- Route line: 156 (GET /api/products/recommendations/:p_id)
+
+Python service logic:
+- File: recommendation_service/app.py
+- Similarity calculation line: 784 (cosine_similarity for query vector)
+
+
+2) Home Personalized Recommendations ("Based On Your Purchases")
+Use case:
+- Personalize homepage using user paid-order history.
+
+Simple example:
+- User has paid orders in ethnic wear.
+- System builds user taste vector from purchased products and recommends related items.
+
+UI location:
+- Homepage section title: "Based On Your Purchases".
+
+Frontend:
+- File: frontend/src/components/HomeRecommendations.tsx
+- Main fetch function line: 17
+- User API call line: 32 (GET /api/products/recommendations/user/:userId)
+- Dynamic title line: 110
+
+Backend API route:
+- File: backend/routes/productRoutes.js
+- Route line: 345 (GET /api/products/recommendations/user/:userId)
+
+Python service logic:
+- File: recommendation_service/app.py
+- Endpoint line: 809 (recommend_for_user)
+- Orders read line: 814 (db["orders"].find({"userId": user_id}))
+- User taste similarity line: 837
+
+
+3) Home Fallback Recommendations ("Styled By Our Model")
+Use case:
+- Fallback when user has no paid order history.
+
+Simple example:
+- New user has no purchases.
+- Frontend picks a seed product and fetches similar products.
+
+UI location:
+- Homepage section title changes to "Styled By Our Model".
+
+Frontend:
+- File: frontend/src/components/HomeRecommendations.tsx
+- Seed fallback API call line: 67 (GET /api/products/recommendations/:seed.p_id)
+- Dynamic title line: 110
+
+Backend/API and Python:
+- Same as Type #1 similarity path.
+
+
+4) Browsing-based Recommendations ("Recently Viewed - You Might Also Like")
+Use case:
+- Recommend based on recently viewed product history.
+
+Simple example:
+- User views 3 western tops.
+- Section shows similar recent-interest products.
+
+UI location:
+- Homepage horizontal slider: "Recently Viewed - You Might Also Like".
+
+Frontend:
+- File: frontend/src/components/BrowsingRecommendations.tsx
+- Browsing API call line: 27 (GET /api/products/recommendations/browsing/:userId)
+- Title lines: 56 and 78
+
+Backend API route:
+- File: backend/routes/productRoutes.js
+- Route line: 399 (GET /api/products/recommendations/browsing/:userId)
+- New-user guard line: 403-407 (checks browsingHistory; returns [] when no history)
+
+Python service logic:
+- File: recommendation_service/app.py
+- Endpoint line: 861 (recommend_for_browsing)
+- Browsing history read line: 865
+- Similarity line: 892
+- Fallback to user-based recs lines: 882, 888, 912
+
+Important note:
+- We patched this so a brand-new user does NOT see this section until they have browsing history.
+
+
+5) Complete Look Recommendations
+Use case:
+- Suggest complete look companions for a product.
+
+Simple example:
+- Current item is a kurthi.
+- Response may include matching bottom and complementary pieces.
+
+UI location:
+- Complete look section near product flow.
+
+Frontend:
+- File: frontend/src/components/CompleteLook.tsx
+- API call line: 28 (GET /api/products/complete-look/:productId)
+
+Backend API route:
+- File: backend/routes/productRoutes.js
+- Route line: 205 (GET /api/products/complete-look/:productId)
+
+Python service logic:
+- File: recommendation_service/app.py
+- Endpoint line: 916 (/recommend/complete-look/{product_id})
+- Similarity line: 947
+
+
+6) Outfit Builder Recommendations
+Use case:
+- Build outfit suggestions by slot (top/bottom/outerwear/accessory).
+
+Simple example:
+- Source product is a crop top.
+- System returns coordinated outfit entries by slot.
+
+UI location:
+- Outfit builder UI component.
+
+Frontend:
+- File: frontend/src/components/OutfitBuilder.tsx
+- API call line: 36 (GET /api/products/outfit/:sourceProduct.p_id)
+- Outfit concept line: 40
+
+Backend API route:
+- File: backend/routes/productRoutes.js
+- Route line: 253 (GET /api/products/outfit/:productId)
+- Slot mapping lines: 314, 320, 327
+
+Python service logic:
+- File: recommendation_service/app.py
+- Endpoint line: 1022 (/recommend/outfit/{product_id})
+- Alt endpoint line: 1132 (/recommend/outfit-api/{product_id})
+- Similarity line: 1167
+
+
+--------------------------------------------------
+B) HOW BROWSING HISTORY IS CAPTURED
+--------------------------------------------------
+
+Flow:
+- User opens product detail endpoint /api/products/:id
+- Backend extracts auth user id (if logged in)
+- Backend writes product view into browsingHistory collection
+- Keeps only latest 20 views per user
+
+Code:
+- File: backend/routes/productRoutes.js
+- extract user id helper line: 44
+- save history helper line: 56
+- browsingHistory collection line: 60
+- product detail route line: 460
+- non-blocking save via setImmediate line: 478-481
+
+
+--------------------------------------------------
+C) HOW IMAGE ENRICHMENT WORKS FOR RECOMMENDATIONS
+--------------------------------------------------
+
+Problem we fixed:
+- AI may return items not present in Mongo or without usable image URLs.
+- This caused blank/broken cards.
+
+Current behavior:
+- Backend now filters/normalizes recommendation images.
+- Frontend ProductCard has fallback handling.
+
+Backend image resolution:
+- File: backend/routes/productRoutes.js
+- BACKEND_PUBLIC_URL line: 8
+- normalizeImageUrl helper line: 29
+- resolveImage helper line: 37
+
+Frontend fallback:
+- File: frontend/src/components/ProductCard.tsx
+- Uses normalized URL + fallback image endpoint + visible placeholder.
+
+
+--------------------------------------------------
+D) calidi.py -> .npz PIPELINE (MODEL BUILD)
+--------------------------------------------------
+
+1) convert.py prepares cleaned CSV with local image paths
+- File: convert.py
+- Reads source CSV line: 5 ("Fashion Dataset.csv")
+- Sets base image path line: 6
+- Creates local_img_path line: 10-11
+- Writes cleaned CSV line: 19 ("Fashion_Dataset_Cleaned.csv")
+
+2) calidi.py builds hybrid feature matrix and saves NPZ
+- File: calidi.py
+- Text features (TF-IDF): line 44 (build_text_features)
+- Numeric scaling: line 73 (build_numeric_features)
+- Image embeddings (ResNet50): line 96 (extract_image_features)
+- Combine all features: line 138 (build_hybrid_features)
+- Recommender class: line 155
+- Similarity recommend method: line 165
+- Evaluation report: line 191
+- Main runner starts: line 261
+- Saves matrix: line 284 (save_npz("hybrid_feature_matrix.npz", ...))
+
+Output artifact:
+- model/hybrid_feature_matrix.npz (base recommendation matrix)
+
+3) Runtime recommendation service loads NPZ and serves APIs
+- File: recommendation_service/app.py
+- Base model path line: 31
+- Runtime model path line: 32
+- initialize runtime index: line 658
+- load npz lines: 664/667/720
+- health/index status lines around 762-773
+
+4) Runtime indexing for newly added products
+- Python runtime index append path:
+- File: recommendation_service/app.py
+- lock line: 52 / 1263
+- atomic save function line: 410
+- persist runtime matrix line: 1281
+
+Meaning:
+- calidi.py creates the initial offline model matrix (.npz)
+- recommendation_service/app.py loads it and can extend runtime index with new products
+
+
+--------------------------------------------------
+E) WHAT load_to_mongo.py DOES
+--------------------------------------------------
+
+- File: load_to_mongo.py
+- Purpose: Import products from Excel (CSV.xlsx) directly into MongoDB products collection.
+- It validates rows, keeps valid URLs, infers category, sets stock, and upserts by p_id.
+- Useful for populating product catalog; separate from AI model build.
+
+Key points:
+- Reads XLSX and normalizes columns
+- Upserts into Mongo products
+- Creates unique index on p_id
+
+
+--------------------------------------------------
+F) QUICK DIFFERENCE SUMMARY
+--------------------------------------------------
+
+- /recommendations/:p_id        -> similarity to one product
+- /recommendations/user/:userId -> personalization from paid orders
+- /recommendations/browsing     -> personalization from recent views
+- /complete-look                -> complementary look suggestions
+- /outfit                       -> slot-based outfit composition
+
+
+--------------------------------------------------
+G) TEST CHECKLIST (FAST)
+--------------------------------------------------
+
+1) New user no history:
+- "Recently Viewed" section should NOT appear.
+
+2) View 3 products (logged in), then refresh home:
+- "Recently Viewed" section should appear.
+
+3) User with paid orders:
+- Home title should show "Based On Your Purchases".
+
+4) User without paid orders:
+- Home falls back to "Styled By Our Model".
+
+5) Product detail page:
+- Similar recommendations should appear for current item.
+
+6) Missing-image candidates:
+- Should not show ghost/invalid items after backend filtering.
+

@@ -5,6 +5,7 @@ const mongoose = require('mongoose');
 const admin = require('../config/firebase');
 
 const IMAGE_BASE = 'http://127.0.0.1:5000/api/products/image';
+const BACKEND_PUBLIC_URL = process.env.BACKEND_PUBLIC_URL || "http://127.0.0.1:5000";
 const PYTHON_SERVICE_URL = process.env.PYTHON_SERVICE_URL || "http://127.0.0.1:8000";
 
 // Helper: stream all GridFS chunks for an image_id and return a Buffer
@@ -22,6 +23,22 @@ async function getImageBuffer(image_id) {
 function stripHtml(str) {
   if (!str) return "";
   return str.replace(/<[^>]*>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function normalizeImageUrl(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return undefined;
+  if (/^https?:\/\//i.test(value)) return encodeURI(value);
+  if (value.startsWith("//")) return encodeURI(`http:${value}`);
+  if (value.startsWith("/")) return encodeURI(`${BACKEND_PUBLIC_URL}${value}`);
+  return encodeURI(value);
+}
+
+function resolveImage(product, rec) {
+  if (product?.image_id && Number.isFinite(Number(product.p_id))) {
+    return `${IMAGE_BASE}/${product.p_id}`;
+  }
+  return normalizeImageUrl(product?.img || rec?.image_url || rec?.image || "");
 }
 
 async function extractUserIdIfLoggedIn(req) {
@@ -84,7 +101,7 @@ router.get('/', async (req, res) => {
     const result = products.map((product) => ({
       ...product,
       id: String(product._id),
-      image: product.image_id ? `${IMAGE_BASE}/${product.p_id}` : (product.img || undefined),
+      image: resolveImage(product),
       description: stripHtml(product.description),
       sizes: ["S", "M", "L", "XL", "XXL"],
       stock: product.stock ?? 50,
@@ -147,12 +164,15 @@ router.get('/recommendations/:p_id', async (req, res) => {
 
     const recs = pythonRes.data;
 
-    const enriched = await Promise.all(recs.map(async (rec) => {
+    const enriched = (await Promise.all(recs.map(async (rec) => {
       try {
         const product = await mongoose.connection.db.collection('products')
           .findOne({ p_id: Number(rec.p_id) });
 
-        if (!product) return { ...rec, id: String(rec.p_id), sizes: ["S", "M", "L", "XL", "XXL"] };
+        if (!product) return null;
+
+        const image = resolveImage(product, rec);
+        if (!image) return null;
 
         return {
           ...rec,
@@ -160,15 +180,15 @@ router.get('/recommendations/:p_id', async (req, res) => {
           name: product.name || rec.name,
           brand: product.brand || rec.brand,
           price: Number(product.price ?? rec.price ?? 0),
-          image: product.image_id ? `${IMAGE_BASE}/${product.p_id}` : (product.img || undefined),
+          image,
           description: stripHtml(product.description || ""),
           category: product.category || "",
           sizes: ["S", "M", "L", "XL", "XXL"],
         };
       } catch {
-        return { ...rec, id: String(rec.p_id), sizes: ["S", "M", "L", "XL", "XXL"] };
+        return null;
       }
-    }));
+    }))).filter(Boolean);
 
     res.json(enriched);
   } catch (err) {
@@ -215,7 +235,7 @@ router.get('/complete-look/:productId', async (req, res) => {
         name: product.name || "Unknown",
         price: Number(product.price ?? 0),
         category: product.category || "",
-        image: product.image_id ? `${IMAGE_BASE}/${product.p_id}` : (product.img || undefined),
+        image: resolveImage(product),
         description: stripHtml(product.description || ""),
         sizes: ["S", "M", "L", "XL", "XXL"],
         stock: product.stock ?? 50,
@@ -226,6 +246,98 @@ router.get('/complete-look/:productId', async (req, res) => {
   } catch (err) {
     console.error("Bridge to Python (complete look) failed:", err.message);
     return res.json([]);
+  }
+});
+
+// Route for: GET /api/products/outfit/:productId
+router.get('/outfit/:productId', async (req, res) => {
+  try {
+    const { productId } = req.params;
+    const topN = Number(req.query.top_n || req.query.top || 4);
+
+    const sourceConditions = [
+      Number.isFinite(Number(productId)) ? { p_id: Number(productId) } : null,
+      mongoose.Types.ObjectId.isValid(String(productId))
+        ? { _id: new mongoose.Types.ObjectId(String(productId)) }
+        : null,
+    ].filter(Boolean);
+    if (sourceConditions.length === 0) {
+      return res.status(404).json({ error: "Product not found" });
+    }
+
+    const sourceProduct = await mongoose.connection.db.collection('products').findOne({
+      $or: sourceConditions,
+    });
+    if (!sourceProduct) {
+      return res.status(404).json({ error: "Product not found" });
+    }
+
+    const pythonRes = await axios.get(
+      `${PYTHON_SERVICE_URL}/recommend/outfit/${encodeURIComponent(String(productId))}`,
+      { params: { top_n: topN }, timeout: 5000 }
+    );
+
+    const payload = pythonRes.data || {};
+    const recItems = Array.isArray(payload)
+      ? payload
+      : (Array.isArray(payload.items) ? payload.items : []);
+    const enrichedItems = [];
+
+    for (const rec of recItems) {
+      const recProductId = String(rec?.productId || rec?.p_id || rec?.id || "").trim();
+      if (!recProductId) continue;
+
+      let product = null;
+      if (mongoose.Types.ObjectId.isValid(recProductId)) {
+        product = await mongoose.connection.db.collection('products').findOne({
+          _id: new mongoose.Types.ObjectId(recProductId),
+        });
+      }
+      if (!product && Number.isFinite(Number(recProductId))) {
+        product = await mongoose.connection.db.collection('products').findOne({
+          p_id: Number(recProductId),
+        });
+      }
+      if (!product) continue;
+
+      const normalizedProduct = {
+        ...product,
+        id: String(product._id),
+        p_id: product.p_id,
+        name: product.name || "Unknown",
+        price: Number(product.price ?? 0),
+        category: product.category || "",
+        image: resolveImage(product),
+        description: stripHtml(product.description || ""),
+        sizes: ["S", "M", "L", "XL", "XXL"],
+        stock: product.stock ?? 50,
+        outfitSlot: product.outfitSlot || "top",
+        subCategory: product.subCategory || "Top",
+      };
+
+      enrichedItems.push({
+        product: normalizedProduct,
+        slot: String(rec?.slot || rec?.outfit_group || ""),
+        subCategory: String(rec?.subCategory || normalizedProduct.subCategory || ""),
+        concept: String(rec?.concept || ""),
+      });
+    }
+
+    return res.json({
+      outfitConcept: (Array.isArray(payload) ? null : (payload.outfitConcept || null)),
+      items: enrichedItems,
+    });
+  } catch (err) {
+    if (err?.code === "ECONNABORTED") {
+      console.error("Outfit builder timeout:", err.message);
+      return res.json({ outfitConcept: null, items: [] });
+    }
+    const status = Number(err?.response?.status || 0);
+    if (status === 404) {
+      return res.status(404).json({ error: "Product not found" });
+    }
+    console.error("Bridge to Python (outfit builder) failed:", err.message);
+    return res.json({ outfitConcept: null, items: [] });
   }
 });
 
@@ -241,19 +353,18 @@ router.get('/recommendations/user/:userId', async (req, res) => {
 
     const recs = pythonRes.data;
 
-    const enriched = await Promise.all(recs.map(async (rec) => {
+    const enriched = (await Promise.all(recs.map(async (rec) => {
       try {
         const pIdNum = Number(rec.p_id);
         const product = await mongoose.connection.db.collection('products')
           .findOne({ p_id: pIdNum });
 
         if (!product) {
-          return {
-            ...rec,
-            id: String(rec.p_id),
-            sizes: ["S", "M", "L", "XL", "XXL"],
-          };
+          return null;
         }
+
+        const image = resolveImage(product, rec);
+        if (!image) return null;
 
         return {
           ...rec,
@@ -262,20 +373,16 @@ router.get('/recommendations/user/:userId', async (req, res) => {
           name: product.name || rec.name,
           brand: product.brand || rec.brand,
           price: Number(product.price ?? rec.price ?? 0),
-          image: product.image_id ? `${IMAGE_BASE}/${product.p_id}` : (product.img || undefined),
+          image,
           description: stripHtml(product.description || ""),
           category: product.category || "",
           stock: product.stock ?? 50,
           sizes: ["S", "M", "L", "XL", "XXL"],
         };
       } catch {
-        return {
-          ...rec,
-          id: String(rec.p_id),
-          sizes: ["S", "M", "L", "XL", "XXL"],
-        };
+        return null;
       }
-    }));
+    }))).filter(Boolean);
 
     res.json(enriched);
   } catch (err) {
@@ -293,6 +400,13 @@ router.get('/recommendations/browsing/:userId', async (req, res) => {
   try {
     const { userId } = req.params;
     const topN = Number(req.query.top_n || req.query.top || 8);
+    const browsingCol = mongoose.connection.db.collection("browsingHistory");
+    const hasHistory = await browsingCol.countDocuments({ userId: String(userId) }, { limit: 1 });
+
+    // Do not show "Recently Viewed" recommendations until user has viewed at least one product.
+    if (!hasHistory) {
+      return res.json([]);
+    }
 
     const pythonRes = await axios.get(`${PYTHON_SERVICE_URL}/recommend/browsing/${encodeURIComponent(userId)}`, {
       params: { top_n: topN }
@@ -300,19 +414,18 @@ router.get('/recommendations/browsing/:userId', async (req, res) => {
 
     const recs = pythonRes.data;
 
-    const enriched = await Promise.all(recs.map(async (rec) => {
+    const enriched = (await Promise.all(recs.map(async (rec) => {
       try {
         const pIdNum = Number(rec.p_id);
         const product = await mongoose.connection.db.collection('products')
           .findOne({ p_id: pIdNum });
 
         if (!product) {
-          return {
-            ...rec,
-            id: String(rec.p_id),
-            sizes: ["S", "M", "L", "XL", "XXL"],
-          };
+          return null;
         }
+
+        const image = resolveImage(product, rec);
+        if (!image) return null;
 
         return {
           ...rec,
@@ -321,20 +434,16 @@ router.get('/recommendations/browsing/:userId', async (req, res) => {
           name: product.name || rec.name,
           brand: product.brand || rec.brand,
           price: Number(product.price ?? rec.price ?? 0),
-          image: product.image_id ? `${IMAGE_BASE}/${product.p_id}` : (product.img || undefined),
+          image,
           description: stripHtml(product.description || ""),
           category: product.category || "",
           stock: product.stock ?? 50,
           sizes: ["S", "M", "L", "XL", "XXL"],
         };
       } catch {
-        return {
-          ...rec,
-          id: String(rec.p_id),
-          sizes: ["S", "M", "L", "XL", "XXL"],
-        };
+        return null;
       }
-    }));
+    }))).filter(Boolean);
 
     res.json(enriched);
   } catch (err) {
@@ -356,7 +465,7 @@ router.get('/:id', async (req, res) => {
     const responsePayload = {
       ...product,
       id: String(product._id),
-      image: product.image_id ? `${IMAGE_BASE}/${product.p_id}` : (product.img || undefined),
+      image: resolveImage(product),
       description: stripHtml(product.description),
       sizes: ["S", "M", "L", "XL", "XXL"],
       stock: product.stock ?? 50,
