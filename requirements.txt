@@ -1,6 +1,6 @@
 pymongo
-gridfs
 pandas
+openpyxl
 Pillow
 python-dotenv
 fastapi
